@@ -31,12 +31,10 @@ import org.apache.calcite.sql.SqlIdentifier;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /** Convert ALTER TABLE DROP (col1 [, col2, ...]) to generate an updated Schema. */
 public class SqlAlterTableDropColumnConverter
@@ -60,17 +58,11 @@ public class SqlAlterTableDropColumnConverter
                         });
 
         SchemaReferencesManager referencesManager = SchemaReferencesManager.create(oldTable);
-        // Sort by dependencies count from smallest to largest. For example, when dropping column a,
-        // b(b as a+1), the order should be: [b, a] after sort.
-        List<String> sortedColumnsToDrop =
-                columnsToDrop.stream()
-                        .sorted(
-                                Comparator.comparingInt(
-                                                col ->
-                                                        referencesManager.getColumnDependencyCount(
-                                                                (String) col))
-                                        .reversed())
-                        .collect(Collectors.toList());
+        // Use topological sort to ensure correct drop order for dependent columns.
+        // This ensures that dependent columns are dropped before the columns they depend on.
+        // For example, when dropping columns a, b(b as a+1), c(c as b+1), the order should be: [c,
+        // b, a].
+        List<String> sortedColumnsToDrop = referencesManager.getTopologicalDropOrder(columnsToDrop);
         List<TableChange> tableChanges = new ArrayList<>(sortedColumnsToDrop.size());
         for (String columnToDrop : sortedColumnsToDrop) {
             referencesManager.dropColumn(columnToDrop, () -> EX_MSG_PREFIX);

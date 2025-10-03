@@ -27,10 +27,13 @@ import org.apache.flink.table.catalog.TableDistribution;
 import org.apache.flink.table.planner.expressions.ColumnReferenceFinder;
 import org.apache.flink.table.utils.EncodingUtils;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -143,6 +146,70 @@ public class SchemaReferencesManager {
 
     public int getColumnDependencyCount(String columnName) {
         return columnToDependencies.getOrDefault(columnName, Set.of()).size();
+    }
+
+    /**
+     * Get the topological sort order for dropping columns. This ensures that dependent columns are
+     * dropped before the columns they depend on.
+     *
+     * @param columnsToDrop the set of columns to drop
+     * @return list of column names in the correct drop order
+     */
+    public List<String> getTopologicalDropOrder(Set<String> columnsToDrop) {
+        // Build a subgraph containing only the columns to drop and their dependencies
+        Map<String, Set<String>> subgraphDependencies = new HashMap<>();
+        Map<String, Integer> inDegree = new HashMap<>();
+
+        // Initialize in-degree for all columns to drop
+        for (String column : columnsToDrop) {
+            inDegree.put(column, 0);
+            subgraphDependencies.put(column, new HashSet<>());
+        }
+
+        // Build the subgraph and calculate in-degrees
+        for (String column : columnsToDrop) {
+            Set<String> dependencies = columnToDependencies.getOrDefault(column, Set.of());
+            for (String dependency : dependencies) {
+                if (columnsToDrop.contains(dependency)) {
+                    // Add edge from column to dependency (column -> dependency)
+                    // This means column depends on dependency, so column should be dropped first
+                    subgraphDependencies.get(column).add(dependency);
+                    inDegree.put(dependency, inDegree.get(dependency) + 1);
+                }
+            }
+        }
+
+        // Topological sort using Kahn's algorithm
+        List<String> result = new ArrayList<>();
+        Queue<String> queue = new LinkedList<>();
+
+        // Find all columns with no incoming edges (in-degree = 0)
+        for (String column : columnsToDrop) {
+            if (inDegree.get(column) == 0) {
+                queue.offer(column);
+            }
+        }
+
+        while (!queue.isEmpty()) {
+            String current = queue.poll();
+            result.add(current);
+
+            // Remove this column and update in-degrees of its dependents
+            for (String dependent : subgraphDependencies.get(current)) {
+                inDegree.put(dependent, inDegree.get(dependent) - 1);
+                if (inDegree.get(dependent) == 0) {
+                    queue.offer(dependent);
+                }
+            }
+        }
+
+        // Check for cycles (should not happen in valid schemas, but safety check)
+        if (result.size() != columnsToDrop.size()) {
+            throw new ValidationException(
+                    "Circular dependency detected in computed columns. Cannot determine drop order.");
+        }
+
+        return result;
     }
 
     public void checkReferences(String columnName, Supplier<String> errorMsg) {
